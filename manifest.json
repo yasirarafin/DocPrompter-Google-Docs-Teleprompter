@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "DocPrompter: Google Docs Teleprompter",
+  "version": "1.0.0",
+  "description": "Transform any Google Doc into a professional, mirror-capable, rich-text teleprompter display.",
+  "permissions": [
+    "activeTab",
+    "storage"
+  ],
+  "action": {
+    "default_title": "Launch Teleprompter"
+  },
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://docs.google.com/document/d/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
