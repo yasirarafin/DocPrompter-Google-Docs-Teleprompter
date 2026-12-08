@@ -32,6 +32,24 @@
   }
 
   // ---------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
+  // Google Docs Cursor Position Detection
+  // ---------------------------------------------------------------------------
+  function getCursorScrollRatio() {
+    const editor = document.querySelector(".kix-appview-editor");
+    const caret = document.querySelector(".kix-cursor-caret");
+    if (!editor || !caret) return null;
+
+    const editorRect = editor.getBoundingClientRect();
+    const caretRect = caret.getBoundingClientRect();
+    if (caretRect.height <= 0 || editor.scrollHeight <= 0) return null;
+
+    const docY = editor.scrollTop + (caretRect.top - editorRect.top);
+    const ratio = docY / editor.scrollHeight;
+    return Math.max(0, Math.min(1, ratio));
+  }
+
+  // ---------------------------------------------------------------------------
   // Document Text & Rich-Text Extraction
   // ---------------------------------------------------------------------------
   function getDocId() {
@@ -163,8 +181,10 @@
   // ---------------------------------------------------------------------------
   // Teleprompter Engine & Overlay
   // ---------------------------------------------------------------------------
-  async function launchPrompter() {
-    if (overlay) return; // Already active
+  async function launchPrompter(startFromCursor = false) {
+    if (overlay) return;
+
+    const cursorRatio = startFromCursor ? getCursorScrollRatio() : null; // Already active
 
     const contentHtml = await fetchDocumentContent();
     if (!contentHtml) return;
@@ -300,10 +320,12 @@
     // --- Event Listeners for UI ---
     btnPlay.addEventListener("click", () => setRunning(!isRunning));
     
+    let initialScrollY = 0;
+
     btnRestart.addEventListener("click", () => {
-      currentScrollY = 0;
-      scroller.scrollTop = 0;
-      showToast("Rewound to Top");
+      currentScrollY = initialScrollY;
+      scroller.scrollTop = initialScrollY;
+      showToast(initialScrollY > 0 ? "Rewound to Cursor" : "Rewound to Top");
     });
 
     btnMirror.addEventListener("click", toggleMirror);
@@ -372,9 +394,9 @@
         toggleGuide();
       } else if (e.key.toLowerCase() === "r") {
         e.preventDefault();
-        currentScrollY = 0;
-        scroller.scrollTop = 0;
-        showToast("Rewound to Top");
+        currentScrollY = initialScrollY;
+        scroller.scrollTop = initialScrollY;
+        showToast(initialScrollY > 0 ? "Rewound to Cursor" : "Rewound to Top");
       } else if (e.code === "Escape") {
         e.preventDefault();
         teardownPrompter();
@@ -404,8 +426,12 @@
     }
 
     // Initialize position and loop
-    currentScrollY = 0;
-    scroller.scrollTop = 0;
+    if (cursorRatio !== null) {
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      initialScrollY = Math.round(cursorRatio * maxScroll);
+    }
+    currentScrollY = initialScrollY;
+    scroller.scrollTop = initialScrollY;
     isRunning = false;
     animationFrameId = requestAnimationFrame(renderStep);
 
@@ -448,11 +474,11 @@
     isRunning = false;
   }
 
-  function togglePrompter() {
+  function togglePrompter(startFromCursor = false) {
     if (overlay) {
       teardownPrompter();
     } else {
-      launchPrompter();
+      launchPrompter(startFromCursor);
     }
   }
 
@@ -462,20 +488,30 @@
   function injectFloatingButton() {
     if (document.getElementById("docprompter-float-trigger")) return;
 
-    const btn = document.createElement("div");
-    btn.id = "docprompter-float-trigger";
-    btn.title = "Turn into Teleprompter";
-    btn.innerHTML = `
-      <span class="dp-icon-cam">🎬</span>
-      <span>Teleprompter</span>
+    const container = document.createElement("div");
+    container.id = "docprompter-float-trigger";
+    container.innerHTML = `
+      <button type="button" class="dp-trigger-btn dp-trigger-top" title="Start Teleprompter from Top">
+        <span class="dp-icon-cam">🎬</span>
+        <span>Teleprompter</span>
+      </button>
+      <span class="dp-trigger-divider"></span>
+      <button type="button" class="dp-trigger-btn dp-trigger-cursor" title="Start Teleprompter from Cursor">
+        <span>📍 From Cursor</span>
+      </button>
     `;
 
-    btn.addEventListener("click", (e) => {
+    container.querySelector(".dp-trigger-top").addEventListener("click", (e) => {
       e.stopPropagation();
-      togglePrompter();
+      togglePrompter(false);
     });
 
-    document.documentElement.appendChild(btn);
+    container.querySelector(".dp-trigger-cursor").addEventListener("click", (e) => {
+      e.stopPropagation();
+      togglePrompter(true);
+    });
+
+    document.documentElement.appendChild(container);
   }
 
   // Attempt button injection once DOM is ready
