@@ -55,7 +55,8 @@ Follow these quick steps to load the extension into Google Chrome:
 ### 2. Presenting & Controlling Playback
 - Press <kbd>Space</kbd> to begin smooth scrolling.
 - Press <kbd>Space</kbd> again at any moment to pause.
-- Use <kbd>↑</kbd> and <kbd>↓</kbd> arrows to speed up or slow down while speaking.
+- Use <kbd>↑</kbd> and <kbd>↓</kbd> arrows to nudge one line up or down without changing play/pause state.
+- Use <kbd>←</kbd> / <kbd>→</kbd> (or <kbd>-</kbd> / <kbd>+</kbd>) to slow down or speed up while speaking.
 - If you need larger or smaller text, use the <kbd>]</kbd> and <kbd>[</kbd> bracket keys.
 - To re-read from the beginning, press <kbd>R</kbd>.
 - When finished, press <kbd>Esc</kbd> to return instantly to your standard Google Doc view.
@@ -78,8 +79,9 @@ For presenters using wide monitors, wide text causes noticeable eye tracking acr
 | Shortcut | Action | Description |
 |:---:|:---|:---|
 | <kbd>Space</kbd> | **Play / Pause** | Start or pause continuous auto-scrolling |
-| <kbd>↑</kbd> | **Speed Up** | Increases scrolling speed by `+0.2x` per frame |
-| <kbd>↓</kbd> | **Slow Down** | Decreases scrolling speed by `-0.2x` per frame (min `0.2x`) |
+| <kbd>↑</kbd> / <kbd>↓</kbd> | **Line Step Up / Down** | Scrolls 1 line up or down while preserving Play/Pause state |
+| <kbd>→</kbd> / <kbd>+</kbd> | **Speed Up** | Increases scrolling speed by `+0.2x` |
+| <kbd>←</kbd> / <kbd>-</kbd> | **Slow Down** | Decreases scrolling speed by `-0.2x` (min `0.2x`) |
 | <kbd>]</kbd> | **Increase Size** | Enlarges text size by `+2px` |
 | <kbd>[</kbd> | **Decrease Size** | Decreases text size by `-2px` (min `20px`) |
 | <kbd>M</kbd> | **Mirror Mode** | Toggles horizontal flip (`scaleX(-1)`) for beam-splitter glass |

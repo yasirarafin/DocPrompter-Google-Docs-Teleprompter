@@ -34,11 +34,12 @@ Once in full-screen teleprompter mode, use the bottom control bar or keyboard sh
 | Action | Button / Control | Keyboard Shortcut |
 | :--- | :--- | :--- |
 | **Play / Pause** | `▶ Play` / `⏸ Pause` | `Space` |
+| **Scroll 1 Line Up / Down** | Mouse wheel / Trackpad | `↑` / `↓` |
+| **Adjust Speed** | Speed slider | `←` / `→` or `-` / `+` |
+| **Adjust Font Size** | Font size slider | `[` / `]` |
 | **Restart** | `↺ Restart` | `R` |
 | **Mirror Mode** | `🪞 Mirror` | `M` |
-| **Reading Guide** | `📏 Guide` | `G` |
-| **Adjust Speed** | Speed slider | `↑` / `↓` |
-| **Adjust Font Size** | Font size slider | `←` / `→` |
+| **Reading Guide** | `👁 Guide` | `G` |
 | **Exit Teleprompter** | `✕ Exit` | `Esc` |
 
 > **Tip**: If you launched with **📍 From Cursor**, pressing **↺ Restart** or **`R`** rewinds back to your cursor's starting position. If you launched from the top, it rewinds to the top.

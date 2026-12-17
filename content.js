@@ -6,14 +6,20 @@
   // State & Settings
   // ---------------------------------------------------------------------------
   let overlay = null;
+  let isLaunching = false;
   let animationFrameId = null;
+  let lastFrameTime = 0;
   let isRunning = false;
   let currentScrollY = 0;
+  let cachedMaxScroll = 0;
   let toastTimer = null;
   let mouseIdleTimer = null;
+  let lastCursorContext = null;
+  let pendingCursorContext = null;
+  let cleanupListeners = [];
 
   const settings = {
-    speed: 2.0,       // px per frame (0.2 to 10.0)
+    speed: 2.0,       // px per 60Hz frame (0.2 to 10.0)
     fontSize: 48,     // px (20 to 120)
     marginWidth: 20,  // vw (5 to 35)
     isMirrored: false,
@@ -35,18 +41,130 @@
   // ---------------------------------------------------------------------------
   // Google Docs Cursor Position Detection
   // ---------------------------------------------------------------------------
-  function getCursorScrollRatio() {
+  function findLocalCaretElement() {
+    const cursors = Array.from(document.querySelectorAll(".kix-cursor"));
+    for (const cursor of cursors) {
+      const nameEl = cursor.querySelector(".kix-cursor-name");
+      if (nameEl && nameEl.textContent && nameEl.textContent.trim().length > 0) {
+        continue; // Skip collaborator cursors
+      }
+      const caret = cursor.querySelector(".kix-cursor-caret");
+      if (caret && caret.getBoundingClientRect().height > 0) {
+        return caret;
+      }
+      if (cursor.getBoundingClientRect().height > 0) {
+        return cursor;
+      }
+    }
+
+    const fallbackCaret = document.querySelector(".kix-cursor-caret");
+    if (fallbackCaret && fallbackCaret.getBoundingClientRect().height > 0) {
+      return fallbackCaret;
+    }
+    return null;
+  }
+
+  function extractAccessibleCaretText(caretRect) {
+    // 1. Check DOM lineviews if Google Docs accessibility/DOM mode is active
+    const lineViews = document.querySelectorAll(".kix-lineview");
+    if (lineViews.length > 0 && caretRect) {
+      let bestLine = null;
+      let bestDist = Infinity;
+      for (const line of lineViews) {
+        const rect = line.getBoundingClientRect();
+        if (rect.height <= 0) continue;
+        const centerY = rect.top + rect.height / 2;
+        const caretCenterY = caretRect.top + caretRect.height / 2;
+        const dist = Math.abs(centerY - caretCenterY);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestLine = line;
+        }
+      }
+      if (bestLine && bestDist < caretRect.height * 2) {
+        const text = bestLine.textContent.replace(/\u200B/g, "").replace(/\s+/g, " ").trim();
+        if (text.length >= 8) return text.slice(0, 80);
+      }
+    }
+
+    // 2. Check Google Docs IME/accessibility iframe buffer
+    try {
+      const imeFrame = document.querySelector(".docs-texteventtarget-iframe");
+      const imeDoc = imeFrame?.contentDocument;
+      if (imeDoc) {
+        const editable = imeDoc.querySelector('[contenteditable="true"]') || imeDoc.body;
+        const text = editable?.textContent?.replace(/\u200B/g, "").replace(/\s+/g, " ").trim();
+        if (text && text.length >= 10) {
+          return text.slice(0, 80);
+        }
+      }
+    } catch (_) {
+      // Ignore cross-origin or restricted iframe access
+    }
+
+    return null;
+  }
+
+  function captureCursorContext() {
     const editor = document.querySelector(".kix-appview-editor");
-    const caret = document.querySelector(".kix-cursor-caret");
+    const caret = findLocalCaretElement();
     if (!editor || !caret) return null;
 
     const editorRect = editor.getBoundingClientRect();
     const caretRect = caret.getBoundingClientRect();
     if (caretRect.height <= 0 || editor.scrollHeight <= 0) return null;
 
-    const docY = editor.scrollTop + (caretRect.top - editorRect.top);
-    const ratio = docY / editor.scrollHeight;
-    return Math.max(0, Math.min(1, ratio));
+    // Prefer page-content bounds (excluding outer grey canvas and page margins)
+    let ratio = null;
+    const pages = Array.from(editor.querySelectorAll(".kix-page-paginated"));
+    if (pages.length > 0) {
+      let totalContentHeight = 0;
+      let accumulatedY = 0;
+      let matched = false;
+
+      for (const page of pages) {
+        const rect = page.getBoundingClientRect();
+        if (rect.height <= 0) continue;
+        const marginPx = Math.min(96, rect.height * 0.09);
+        const contentTop = rect.top + marginPx;
+        const contentBottom = rect.bottom - marginPx;
+        const contentHeight = Math.max(1, contentBottom - contentTop);
+
+        if (!matched && caretRect.top <= rect.bottom) {
+          const offsetInPage = Math.max(0, Math.min(contentHeight, caretRect.top - contentTop));
+          accumulatedY += offsetInPage;
+          matched = true;
+        } else if (!matched) {
+          accumulatedY += contentHeight;
+        }
+        totalContentHeight += contentHeight;
+      }
+
+      if (matched && totalContentHeight > 0) {
+        ratio = accumulatedY / totalContentHeight;
+      }
+    }
+
+    if (ratio === null) {
+      const docY = editor.scrollTop + (caretRect.top - editorRect.top);
+      ratio = docY / editor.scrollHeight;
+    }
+
+    const clampedRatio = Math.max(0, Math.min(1, ratio));
+    const textSnippet = extractAccessibleCaretText(caretRect);
+
+    return {
+      ratio: clampedRatio,
+      textSnippet,
+      timestamp: Date.now()
+    };
+  }
+
+  function refreshSavedCursorContext() {
+    const ctx = captureCursorContext();
+    if (ctx) {
+      lastCursorContext = ctx;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -60,17 +178,16 @@
   async function fetchDocumentContent() {
     const docId = getDocId();
     if (!docId) {
-      alert("DocPrompter: No Google Document ID detected in URL.");
-      return null;
+      return { html: null, error: "DocPrompter: No Google Document ID detected in URL." };
     }
 
     // Try HTML export first for rich text preservation
     try {
       const htmlUrl = `https://docs.google.com/document/d/${docId}/export?format=html`;
-      const res = await fetch(htmlUrl);
+      const res = await fetch(htmlUrl, { cache: "no-store" });
       if (res.ok) {
         const rawHtml = await res.text();
-        return sanitizeAndProcessHtml(rawHtml);
+        return { html: sanitizeAndProcessHtml(rawHtml), error: null };
       }
     } catch (err) {
       console.warn("DocPrompter: HTML export failed, falling back to plain text:", err);
@@ -79,17 +196,26 @@
     // Fallback: Plain text export
     try {
       const txtUrl = `https://docs.google.com/document/d/${docId}/export?format=txt`;
-      const res = await fetch(txtUrl);
+      const res = await fetch(txtUrl, { cache: "no-store" });
       if (res.ok) {
         const rawTxt = await res.text();
-        return `<p>${rawTxt.replace(/\n\n/g, "</p><p>").replace(/\n/g, "<br>")}</p>`;
+        const escaped = rawTxt
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+        return {
+          html: `<p>${escaped.replace(/\n\n/g, "</p><p>").replace(/\n/g, "<br>")}</p>`,
+          error: null
+        };
       }
     } catch (err) {
       console.error("DocPrompter: Text export failed:", err);
     }
 
-    alert("DocPrompter: Unable to export document text. Please verify you are logged into Google Docs.");
-    return null;
+    return {
+      html: null,
+      error: "DocPrompter: Unable to export document text. Please verify you are logged into Google Docs."
+    };
   }
 
   // Check if a color string is too dark for OLED black background
@@ -181,16 +307,337 @@
   // ---------------------------------------------------------------------------
   // Teleprompter Engine & Overlay
   // ---------------------------------------------------------------------------
+  function attachGlobalKeyListeners(keyDownFn, keyUpFn) {
+    const targets = [window];
+    document.querySelectorAll("iframe").forEach((frame) => {
+      try {
+        if (frame.contentWindow && frame.contentWindow !== window) {
+          targets.push(frame.contentWindow);
+        }
+      } catch (_) {
+        // Ignore cross-origin iframes
+      }
+    });
+
+    targets.forEach((target) => {
+      try {
+        target.addEventListener("keydown", keyDownFn, true);
+        target.addEventListener("keyup", keyUpFn, true);
+        cleanupListeners.push(() => {
+          try {
+            target.removeEventListener("keydown", keyDownFn, true);
+            target.removeEventListener("keyup", keyUpFn, true);
+          } catch (_) {
+            // Frame may have been detached
+          }
+        });
+      } catch (_) {
+        // Ignore inaccessible frames
+      }
+    });
+  }
+
   async function launchPrompter(startFromCursor = false) {
-    if (overlay) return;
+    if (overlay || isLaunching) return;
+    isLaunching = true;
 
-    const cursorRatio = startFromCursor ? getCursorScrollRatio() : null; // Already active
+    let cursorContext = null;
+    if (startFromCursor) {
+      cursorContext = pendingCursorContext || captureCursorContext();
+      if (!cursorContext && lastCursorContext && Date.now() - lastCursorContext.timestamp < 60000) {
+        cursorContext = lastCursorContext;
+      }
+    }
+    pendingCursorContext = null;
 
-    const contentHtml = await fetchDocumentContent();
-    if (!contentHtml) return;
-
+    // Create overlay immediately so fullscreen & loading feedback happen inside user gesture
     overlay = document.createElement("div");
     overlay.id = "docprompter-hud";
+    overlay.tabIndex = -1;
+    overlay.innerHTML = `<div class="dp-loading-state">Loading script...</div>`;
+
+    document.documentElement.classList.add("dp-hud-open");
+    document.documentElement.appendChild(overlay);
+
+    const focusOverlay = () => {
+      if (overlay) {
+        try {
+          overlay.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+    };
+    focusOverlay();
+
+    if (overlay.requestFullscreen) {
+      overlay.requestFullscreen().catch(() => {});
+    }
+
+    // State scoped to active overlay session
+    let scroller = null;
+    let content = null;
+    let guideBar = null;
+    let iconPlay = null;
+    let labelPlay = null;
+    let btnMirror = null;
+    let btnGuide = null;
+    let sliderSpeed = null;
+    let sliderSize = null;
+    let sliderMargin = null;
+    let valSpeed = null;
+    let valSize = null;
+    let valMargin = null;
+    let initialScrollY = 0;
+    let hasUserMoved = false;
+    let userInteractingUntil = 0;
+
+    function updateScrollMetrics() {
+      if (!scroller) return;
+      cachedMaxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    }
+
+    function stopRenderLoop() {
+      if (animationFrameId !== null) {
+        cancelAnimationFrame(animationFrameId);
+        animationFrameId = null;
+      }
+    }
+
+    function renderStep(now) {
+      animationFrameId = null;
+      if (!overlay || !isRunning || !scroller) return;
+
+      const elapsedMs = Math.min(now - lastFrameTime, 50);
+      lastFrameTime = now;
+      const frameFactor = elapsedMs / (1000 / 60);
+
+      currentScrollY += settings.speed * frameFactor;
+
+      if (currentScrollY >= cachedMaxScroll) {
+        currentScrollY = cachedMaxScroll;
+        scroller.scrollTop = cachedMaxScroll;
+        setRunning(false);
+        showToast("End of Document");
+        return;
+      }
+
+      scroller.scrollTop = currentScrollY;
+      animationFrameId = requestAnimationFrame(renderStep);
+    }
+
+    function startRenderLoop() {
+      if (animationFrameId !== null) return;
+      lastFrameTime = performance.now();
+      animationFrameId = requestAnimationFrame(renderStep);
+    }
+
+    function setRunning(running) {
+      if (!overlay || isLaunching) return;
+      isRunning = running;
+      if (isRunning) {
+        hasUserMoved = true;
+        if (iconPlay) iconPlay.textContent = "⏸";
+        if (labelPlay) labelPlay.textContent = "Pause";
+        startRenderLoop();
+        showToast("Playing");
+      } else {
+        if (iconPlay) iconPlay.textContent = "▶";
+        if (labelPlay) labelPlay.textContent = "Play";
+        stopRenderLoop();
+        showToast("Paused");
+      }
+    }
+
+    function resetMouseIdle() {
+      if (!overlay) return;
+      overlay.classList.remove("dp-cursor-hidden");
+      if (mouseIdleTimer) clearTimeout(mouseIdleTimer);
+      if (isRunning) {
+        mouseIdleTimer = setTimeout(() => {
+          if (overlay && isRunning) {
+            overlay.classList.add("dp-cursor-hidden");
+          }
+        }, 2500);
+      }
+    }
+
+    function updateSpeed(newSpeed, triggerToast = false) {
+      settings.speed = Math.max(0.2, Math.min(10.0, Math.round(newSpeed * 10) / 10));
+      if (sliderSpeed) sliderSpeed.value = settings.speed;
+      if (valSpeed) valSpeed.textContent = `${settings.speed.toFixed(1)}x`;
+      chrome?.storage?.sync?.set({ dp_speed: settings.speed });
+      if (triggerToast) showToast(`Speed: ${settings.speed.toFixed(1)}x`);
+    }
+
+    function updateFontSize(newSize, triggerToast = false) {
+      settings.fontSize = Math.max(20, Math.min(120, newSize));
+      if (content) content.style.fontSize = `${settings.fontSize}px`;
+      if (sliderSize) sliderSize.value = settings.fontSize;
+      if (valSize) valSize.textContent = `${settings.fontSize}px`;
+      updateScrollMetrics();
+      if (scroller && currentScrollY > cachedMaxScroll) {
+        currentScrollY = cachedMaxScroll;
+        scroller.scrollTop = cachedMaxScroll;
+      }
+      chrome?.storage?.sync?.set({ dp_fontSize: settings.fontSize });
+      if (triggerToast) showToast(`Font Size: ${settings.fontSize}px`);
+    }
+
+    function updateMargin(newMargin) {
+      settings.marginWidth = Math.max(5, Math.min(35, newMargin));
+      if (content) {
+        content.style.paddingLeft = `${settings.marginWidth}vw`;
+        content.style.paddingRight = `${settings.marginWidth}vw`;
+      }
+      if (sliderMargin) sliderMargin.value = settings.marginWidth;
+      if (valMargin) valMargin.textContent = `${settings.marginWidth}vw`;
+      updateScrollMetrics();
+      if (scroller && currentScrollY > cachedMaxScroll) {
+        currentScrollY = cachedMaxScroll;
+        scroller.scrollTop = cachedMaxScroll;
+      }
+      chrome?.storage?.sync?.set({ dp_marginWidth: settings.marginWidth });
+    }
+
+    function toggleMirror() {
+      settings.isMirrored = !settings.isMirrored;
+      if (scroller) scroller.classList.toggle("dp-mirrored", settings.isMirrored);
+      if (btnMirror) btnMirror.classList.toggle("dp-btn-active", settings.isMirrored);
+      chrome?.storage?.sync?.set({ dp_isMirrored: settings.isMirrored });
+      showToast(settings.isMirrored ? "Mirror Mode ON" : "Mirror Mode OFF");
+    }
+
+    function toggleGuide() {
+      settings.showGuide = !settings.showGuide;
+      if (guideBar) guideBar.classList.toggle("dp-hidden", !settings.showGuide);
+      if (btnGuide) btnGuide.classList.toggle("dp-btn-active", settings.showGuide);
+      chrome?.storage?.sync?.set({ dp_showGuide: settings.showGuide });
+      showToast(settings.showGuide ? "Guide ON" : "Guide OFF");
+    }
+
+    function getLineHeightPx() {
+      if (!content) return settings.fontSize * 1.65;
+      const computed = window.getComputedStyle(content).lineHeight;
+      const parsed = parseFloat(computed);
+      return !Number.isNaN(parsed) && parsed > 0 ? parsed : settings.fontSize * 1.65;
+    }
+
+    function stepLines(deltaLines) {
+      if (!scroller) return;
+      hasUserMoved = true;
+      const nextY = Math.max(0, Math.min(cachedMaxScroll, currentScrollY + getLineHeightPx() * deltaLines));
+      currentScrollY = nextY;
+      scroller.scrollTop = nextY;
+    }
+
+    function rewindToStart() {
+      if (!scroller) return;
+      hasUserMoved = false;
+      currentScrollY = initialScrollY;
+      scroller.scrollTop = initialScrollY;
+      showToast(initialScrollY > 0 ? "Rewound to Cursor" : "Rewound to Top");
+    }
+
+    function blurFocusedHudControl() {
+      const active = document.activeElement;
+      if (active && active !== overlay && overlay && overlay.contains(active) && typeof active.blur === "function") {
+        active.blur();
+      }
+      focusOverlay();
+    }
+
+    // Keyboard Shortcuts (attached across window + accessible Google Docs iframes)
+    const keyHandler = (e) => {
+      if (!overlay) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (e.code === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        teardownPrompter();
+        return;
+      }
+
+      if (isLaunching) return;
+
+      if (e.code === "Space") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        blurFocusedHudControl();
+        setRunning(!isRunning);
+        resetMouseIdle();
+      } else if (e.code === "ArrowUp") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        blurFocusedHudControl();
+        stepLines(-1);
+        resetMouseIdle();
+      } else if (e.code === "ArrowDown") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        blurFocusedHudControl();
+        stepLines(1);
+        resetMouseIdle();
+      } else if (e.code === "ArrowLeft" || e.code === "Minus" || e.code === "NumpadSubtract") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        blurFocusedHudControl();
+        updateSpeed(settings.speed - 0.2, true);
+      } else if (e.code === "ArrowRight" || e.code === "Equal" || e.code === "NumpadAdd") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        blurFocusedHudControl();
+        updateSpeed(settings.speed + 0.2, true);
+      } else if (e.code === "BracketRight") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        blurFocusedHudControl();
+        updateFontSize(settings.fontSize + 2, true);
+      } else if (e.code === "BracketLeft") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        blurFocusedHudControl();
+        updateFontSize(settings.fontSize - 2, true);
+      } else if (e.code === "KeyM" || e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        blurFocusedHudControl();
+        toggleMirror();
+      } else if (e.code === "KeyG" || e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        blurFocusedHudControl();
+        toggleGuide();
+      } else if (e.code === "KeyR" || e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        blurFocusedHudControl();
+        rewindToStart();
+      }
+    };
+
+    const keyUpHandler = (e) => {
+      if (!overlay) return;
+      if (e.code === "Space" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    };
+
+    attachGlobalKeyListeners(keyHandler, keyUpHandler);
+
+    // Fetch document content while loading overlay is visible
+    const { html: contentHtml, error } = await fetchDocumentContent();
+    if (!overlay) {
+      isLaunching = false;
+      return; // Cancelled while loading
+    }
+    if (!contentHtml) {
+      teardownPrompter();
+      if (error) alert(error);
+      return;
+    }
+
+    isLaunching = false;
 
     overlay.innerHTML = `
       <div id="dp-status-toast"></div>
@@ -204,19 +651,19 @@
 
       <nav class="dp-control-bar" aria-label="Teleprompter Controls">
         <div class="dp-hud-group">
-          <button id="dp-btn-play" class="dp-btn dp-btn-primary" title="Play / Pause (Space)">
-            <span id="dp-icon-play">${isRunning ? "⏸" : "▶"}</span>
-            <span id="dp-label-play">${isRunning ? "Pause" : "Play"}</span>
+          <button type="button" id="dp-btn-play" class="dp-btn dp-btn-primary" title="Play / Pause (Space)">
+            <span id="dp-icon-play">▶</span>
+            <span id="dp-label-play">Play</span>
           </button>
-          <button id="dp-btn-restart" class="dp-btn" title="Restart from Top (R)">↺ Restart</button>
-          <button id="dp-btn-mirror" class="dp-btn ${settings.isMirrored ? "dp-btn-active" : ""}" title="Mirror for Beam-Splitter Glass (M)">🪞 Mirror</button>
-          <button id="dp-btn-guide" class="dp-btn ${settings.showGuide ? "dp-btn-active" : ""}" title="Toggle Eyeline Guide (G)">👁 Guide</button>
+          <button type="button" id="dp-btn-restart" class="dp-btn" title="Restart (R)">↺ Restart</button>
+          <button type="button" id="dp-btn-mirror" class="dp-btn ${settings.isMirrored ? "dp-btn-active" : ""}" title="Mirror for Beam-Splitter Glass (M)">🪞 Mirror</button>
+          <button type="button" id="dp-btn-guide" class="dp-btn ${settings.showGuide ? "dp-btn-active" : ""}" title="Toggle Eyeline Guide (G)">👁 Guide</button>
         </div>
 
         <div class="dp-hud-divider"></div>
 
         <div class="dp-hud-group">
-          <label for="dp-slider-speed" title="Adjust Speed (↑ / ↓)">Speed: <span class="dp-hud-val" id="dp-val-speed">${settings.speed.toFixed(1)}x</span></label>
+          <label for="dp-slider-speed" title="Adjust Speed (← / → or - / +)">Speed: <span class="dp-hud-val" id="dp-val-speed">${settings.speed.toFixed(1)}x</span></label>
           <input type="range" id="dp-slider-speed" min="0.2" max="10.0" step="0.2" value="${settings.speed}">
         </div>
 
@@ -233,212 +680,161 @@
         <div class="dp-hud-divider"></div>
 
         <div class="dp-hud-group">
-          <button id="dp-btn-exit" class="dp-btn dp-btn-danger" title="Exit Teleprompter (Esc)">✕ Exit</button>
+          <button type="button" id="dp-btn-exit" class="dp-btn dp-btn-danger" title="Exit Teleprompter (Esc)">✕ Exit</button>
         </div>
       </nav>
     `;
 
-    document.documentElement.appendChild(overlay);
+    scroller = overlay.querySelector(".dp-scroller");
+    content = overlay.querySelector(".dp-content");
+    guideBar = overlay.querySelector(".dp-guide-bar");
 
-    const scroller = overlay.querySelector(".dp-scroller");
-    const content = overlay.querySelector(".dp-content");
-    const guideBar = overlay.querySelector(".dp-guide-bar");
-
-    // HUD Elements
     const btnPlay = overlay.querySelector("#dp-btn-play");
-    const iconPlay = overlay.querySelector("#dp-icon-play");
-    const labelPlay = overlay.querySelector("#dp-label-play");
+    iconPlay = overlay.querySelector("#dp-icon-play");
+    labelPlay = overlay.querySelector("#dp-label-play");
     const btnRestart = overlay.querySelector("#dp-btn-restart");
-    const btnMirror = overlay.querySelector("#dp-btn-mirror");
-    const btnGuide = overlay.querySelector("#dp-btn-guide");
+    btnMirror = overlay.querySelector("#dp-btn-mirror");
+    btnGuide = overlay.querySelector("#dp-btn-guide");
     const btnExit = overlay.querySelector("#dp-btn-exit");
 
-    const sliderSpeed = overlay.querySelector("#dp-slider-speed");
-    const sliderSize = overlay.querySelector("#dp-slider-size");
-    const sliderMargin = overlay.querySelector("#dp-slider-margin");
+    sliderSpeed = overlay.querySelector("#dp-slider-speed");
+    sliderSize = overlay.querySelector("#dp-slider-size");
+    sliderMargin = overlay.querySelector("#dp-slider-margin");
 
-    const valSpeed = overlay.querySelector("#dp-val-speed");
-    const valSize = overlay.querySelector("#dp-val-size");
-    const valMargin = overlay.querySelector("#dp-val-margin");
+    valSpeed = overlay.querySelector("#dp-val-speed");
+    valSize = overlay.querySelector("#dp-val-size");
+    valMargin = overlay.querySelector("#dp-val-margin");
 
-    // --- Control Handlers ---
-    function setRunning(running) {
-      isRunning = running;
-      if (isRunning) {
-        iconPlay.textContent = "⏸";
-        labelPlay.textContent = "Pause";
-        showToast("Playing");
-      } else {
-        iconPlay.textContent = "▶";
-        labelPlay.textContent = "Play";
-        showToast("Paused");
+    function computeInitialScrollY(ctx) {
+      if (!ctx || !scroller || !content) return 0;
+
+      if (ctx.textSnippet) {
+        const needle = ctx.textSnippet.slice(0, 36).toLowerCase();
+        const blocks = content.querySelectorAll("p, h1, h2, h3, h4, h5, h6, li");
+        const contentHeight = Math.max(1, content.scrollHeight);
+        let bestEl = null;
+        let bestRatioDiff = Infinity;
+
+        for (const el of blocks) {
+          const blockText = el.textContent.replace(/\s+/g, " ").trim().toLowerCase();
+          if (blockText && blockText.includes(needle)) {
+            const elRatio = el.offsetTop / contentHeight;
+            const diff = Math.abs(elRatio - ctx.ratio);
+            if (diff < bestRatioDiff) {
+              bestRatioDiff = diff;
+              bestEl = el;
+            }
+          }
+        }
+
+        if (bestEl) {
+          const guideOffset = scroller.clientHeight * 0.333;
+          const targetY = bestEl.offsetTop - guideOffset;
+          return Math.max(0, Math.min(cachedMaxScroll, Math.round(targetY)));
+        }
       }
-    }
 
-    function updateSpeed(newSpeed, triggerToast = false) {
-      settings.speed = Math.max(0.2, Math.min(10.0, Math.round(newSpeed * 10) / 10));
-      sliderSpeed.value = settings.speed;
-      valSpeed.textContent = `${settings.speed.toFixed(1)}x`;
-      chrome?.storage?.sync?.set({ dp_speed: settings.speed });
-      if (triggerToast) showToast(`Speed: ${settings.speed.toFixed(1)}x`);
-    }
-
-    function updateFontSize(newSize, triggerToast = false) {
-      settings.fontSize = Math.max(20, Math.min(120, newSize));
-      content.style.fontSize = `${settings.fontSize}px`;
-      sliderSize.value = settings.fontSize;
-      valSize.textContent = `${settings.fontSize}px`;
-      chrome?.storage?.sync?.set({ dp_fontSize: settings.fontSize });
-      if (triggerToast) showToast(`Font Size: ${settings.fontSize}px`);
-    }
-
-    function updateMargin(newMargin) {
-      settings.marginWidth = Math.max(5, Math.min(35, newMargin));
-      content.style.paddingLeft = `${settings.marginWidth}vw`;
-      content.style.paddingRight = `${settings.marginWidth}vw`;
-      sliderMargin.value = settings.marginWidth;
-      valMargin.textContent = `${settings.marginWidth}vw`;
-      chrome?.storage?.sync?.set({ dp_marginWidth: settings.marginWidth });
-    }
-
-    function toggleMirror() {
-      settings.isMirrored = !settings.isMirrored;
-      scroller.classList.toggle("dp-mirrored", settings.isMirrored);
-      btnMirror.classList.toggle("dp-btn-active", settings.isMirrored);
-      chrome?.storage?.sync?.set({ dp_isMirrored: settings.isMirrored });
-      showToast(settings.isMirrored ? "Mirror Mode ON" : "Mirror Mode OFF");
-    }
-
-    function toggleGuide() {
-      settings.showGuide = !settings.showGuide;
-      guideBar.classList.toggle("dp-hidden", !settings.showGuide);
-      btnGuide.classList.toggle("dp-btn-active", settings.showGuide);
-      chrome?.storage?.sync?.set({ dp_showGuide: settings.showGuide });
-      showToast(settings.showGuide ? "Guide ON" : "Guide OFF");
+      return Math.max(0, Math.min(cachedMaxScroll, Math.round(ctx.ratio * cachedMaxScroll)));
     }
 
     // --- Event Listeners for UI ---
-    btnPlay.addEventListener("click", () => setRunning(!isRunning));
-    
-    let initialScrollY = 0;
+    const bindHudButton = (btn, handler) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        handler();
+        btn.blur();
+        focusOverlay();
+      });
+    };
 
-    btnRestart.addEventListener("click", () => {
-      currentScrollY = initialScrollY;
-      scroller.scrollTop = initialScrollY;
-      showToast(initialScrollY > 0 ? "Rewound to Cursor" : "Rewound to Top");
+    bindHudButton(btnPlay, () => {
+      setRunning(!isRunning);
+      resetMouseIdle();
+    });
+    bindHudButton(btnRestart, rewindToStart);
+    bindHudButton(btnMirror, toggleMirror);
+    bindHudButton(btnGuide, toggleGuide);
+    btnExit.addEventListener("click", (e) => {
+      e.stopPropagation();
+      teardownPrompter();
     });
 
-    btnMirror.addEventListener("click", toggleMirror);
-    btnGuide.addEventListener("click", toggleGuide);
-    btnExit.addEventListener("click", teardownPrompter);
+    const bindHudSlider = (slider, onInput) => {
+      slider.addEventListener("input", onInput);
+      const releaseFocus = () => {
+        slider.blur();
+        focusOverlay();
+      };
+      slider.addEventListener("change", releaseFocus);
+      slider.addEventListener("pointerup", releaseFocus);
+    };
 
-    sliderSpeed.addEventListener("input", (e) => updateSpeed(parseFloat(e.target.value)));
-    sliderSize.addEventListener("input", (e) => updateFontSize(parseInt(e.target.value, 10)));
-    sliderMargin.addEventListener("input", (e) => updateMargin(parseInt(e.target.value, 10)));
+    bindHudSlider(sliderSpeed, (e) => updateSpeed(parseFloat(e.target.value)));
+    bindHudSlider(sliderSize, (e) => updateFontSize(parseInt(e.target.value, 10)));
+    bindHudSlider(sliderMargin, (e) => updateMargin(parseInt(e.target.value, 10)));
 
-    // Sync manual scrolling (mouse wheel or trackpad)
+    // Sync manual scrolling (mouse wheel / trackpad / scrollbar) without fighting programmatic scroll
+    const markUserScroll = () => {
+      hasUserMoved = true;
+      userInteractingUntil = performance.now() + 400;
+    };
+    scroller.addEventListener("wheel", markUserScroll, { passive: true });
+    scroller.addEventListener("touchstart", markUserScroll, { passive: true });
+    scroller.addEventListener("touchmove", markUserScroll, { passive: true });
+    scroller.addEventListener("pointerdown", markUserScroll, { passive: true });
+
     scroller.addEventListener("scroll", () => {
-      if (Math.abs(scroller.scrollTop - currentScrollY) > 5) {
+      if (!isRunning || performance.now() <= userInteractingUntil) {
         currentScrollY = scroller.scrollTop;
       }
     }, { passive: true });
 
-    // Idle Mouse Timer: Hide cursor and control bar when playing
-    function resetMouseIdle() {
-      if (!overlay) return;
-      overlay.classList.remove("dp-cursor-hidden");
-      if (mouseIdleTimer) clearTimeout(mouseIdleTimer);
-      if (isRunning) {
-        mouseIdleTimer = setTimeout(() => {
-          if (overlay && isRunning) {
-            overlay.classList.add("dp-cursor-hidden");
-          }
-        }, 2500);
+    // Clicking anywhere outside HUD controls keeps overlay focused for keyboard shortcuts
+    overlay.addEventListener("pointerdown", (e) => {
+      if (!e.target.closest(".dp-control-bar")) {
+        focusOverlay();
       }
-    }
+    });
+    overlay.addEventListener("pointerup", () => {
+      blurFocusedHudControl();
+    });
     overlay.addEventListener("mousemove", resetMouseIdle);
 
-    // Keyboard Shortcuts
-    const keyHandler = (e) => {
-      if (!overlay) return;
-
-      // Ignore when focused inside input elements
-      if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) {
-        if (e.code === "Escape") {
-          e.target.blur();
-        }
-        return;
-      }
-
-      if (e.code === "Space") {
-        e.preventDefault();
-        setRunning(!isRunning);
-        resetMouseIdle();
-      } else if (e.code === "ArrowUp") {
-        e.preventDefault();
-        updateSpeed(settings.speed + 0.2, true);
-      } else if (e.code === "ArrowDown") {
-        e.preventDefault();
-        updateSpeed(settings.speed - 0.2, true);
-      } else if (e.code === "BracketRight") {
-        e.preventDefault();
-        updateFontSize(settings.fontSize + 2, true);
-      } else if (e.code === "BracketLeft") {
-        e.preventDefault();
-        updateFontSize(settings.fontSize - 2, true);
-      } else if (e.key.toLowerCase() === "m") {
-        e.preventDefault();
-        toggleMirror();
-      } else if (e.key.toLowerCase() === "g") {
-        e.preventDefault();
-        toggleGuide();
-      } else if (e.key.toLowerCase() === "r") {
-        e.preventDefault();
+    // Keep cachedMaxScroll & fullscreen start position accurate across viewport changes
+    const handleViewportChange = () => {
+      if (!overlay || !scroller) return;
+      updateScrollMetrics();
+      if (!hasUserMoved && cursorContext) {
+        initialScrollY = computeInitialScrollY(cursorContext);
         currentScrollY = initialScrollY;
         scroller.scrollTop = initialScrollY;
-        showToast(initialScrollY > 0 ? "Rewound to Cursor" : "Rewound to Top");
-      } else if (e.code === "Escape") {
-        e.preventDefault();
-        teardownPrompter();
       }
+      focusOverlay();
     };
 
-    window.addEventListener("keydown", keyHandler, true);
-    overlay.__keyHandler = keyHandler;
+    document.addEventListener("fullscreenchange", handleViewportChange);
+    window.addEventListener("resize", handleViewportChange);
+    cleanupListeners.push(() => {
+      document.removeEventListener("fullscreenchange", handleViewportChange);
+      window.removeEventListener("resize", handleViewportChange);
+    });
 
-    // --- Smooth Animation Step ---
-    function renderStep() {
-      if (!overlay) return;
-
-      if (isRunning && scroller) {
-        // Increment fractional scroll distance
-        currentScrollY += settings.speed;
-        scroller.scrollTop = currentScrollY;
-
-        // Auto-pause at bottom
-        if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 5) {
-          setRunning(false);
-          showToast("End of Document");
-        }
-      }
-
-      animationFrameId = requestAnimationFrame(renderStep);
+    if (typeof ResizeObserver !== "undefined") {
+      const resizeObserver = new ResizeObserver(() => {
+        updateScrollMetrics();
+      });
+      resizeObserver.observe(scroller);
+      resizeObserver.observe(content);
+      cleanupListeners.push(() => resizeObserver.disconnect());
     }
 
-    // Initialize position and loop
-    if (cursorRatio !== null) {
-      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-      initialScrollY = Math.round(cursorRatio * maxScroll);
-    }
+    // Initialize position
+    updateScrollMetrics();
+    initialScrollY = computeInitialScrollY(cursorContext);
     currentScrollY = initialScrollY;
     scroller.scrollTop = initialScrollY;
     isRunning = false;
-    animationFrameId = requestAnimationFrame(renderStep);
-
-    // Request fullscreen mode
-    if (overlay.requestFullscreen) {
-      overlay.requestFullscreen().catch(() => {});
-    }
+    focusOverlay();
 
     showToast("Press Space to Start");
   }
@@ -447,7 +843,8 @@
   // Teardown Prompter
   // ---------------------------------------------------------------------------
   function teardownPrompter() {
-    if (animationFrameId) {
+    isLaunching = false;
+    if (animationFrameId !== null) {
       cancelAnimationFrame(animationFrameId);
       animationFrameId = null;
     }
@@ -460,14 +857,16 @@
       toastTimer = null;
     }
 
+    cleanupListeners.forEach((fn) => fn());
+    cleanupListeners = [];
+
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
 
+    document.documentElement.classList.remove("dp-hud-open");
+
     if (overlay) {
-      if (overlay.__keyHandler) {
-        window.removeEventListener("keydown", overlay.__keyHandler, true);
-      }
       overlay.remove();
       overlay = null;
     }
@@ -475,7 +874,7 @@
   }
 
   function togglePrompter(startFromCursor = false) {
-    if (overlay) {
+    if (overlay || isLaunching) {
       teardownPrompter();
     } else {
       launchPrompter(startFromCursor);
@@ -501,18 +900,34 @@
       </button>
     `;
 
-    container.querySelector(".dp-trigger-top").addEventListener("click", (e) => {
+    const btnTop = container.querySelector(".dp-trigger-top");
+    const btnCursor = container.querySelector(".dp-trigger-cursor");
+
+    // Prevent mousedown from stealing focus out of Google Docs before reading cursor
+    btnTop.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+    });
+    btnCursor.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      pendingCursorContext = captureCursorContext();
+    });
+
+    btnTop.addEventListener("click", (e) => {
       e.stopPropagation();
       togglePrompter(false);
     });
 
-    container.querySelector(".dp-trigger-cursor").addEventListener("click", (e) => {
+    btnCursor.addEventListener("click", (e) => {
       e.stopPropagation();
       togglePrompter(true);
     });
 
     document.documentElement.appendChild(container);
   }
+
+  // Keep last known cursor context fresh as the user clicks or types in Google Docs
+  document.addEventListener("mouseup", refreshSavedCursorContext, true);
+  document.addEventListener("keyup", refreshSavedCursorContext, true);
 
   // Attempt button injection once DOM is ready
   if (document.readyState === "loading") {
